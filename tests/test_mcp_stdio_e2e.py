@@ -204,7 +204,11 @@ def test_real_stdio_integrity_guards_and_formula_preservation(tmp_path: Path) ->
                 assert "category_label_unverified" in bad["points"][0]["unverifiable_reasons"]
 
                 empty = await session.call_tool("audit_chart_values", {**args, "mappings": []})
-                assert empty.isError
+                # MCP 2.4.1 uses is_error; MCP 1.x uses isError. Both must
+                # report a real tool error, not a successful empty audit.
+                error_flag = getattr(empty, "is_error", getattr(empty, "isError", None))
+                assert error_flag is True, empty
+                assert any("mappings" in getattr(item, "text", "") for item in empty.content), empty
                 assert tuple(hashlib.sha256(f.read_bytes()).digest() for f in (p, x)) == before
 
     asyncio.run(run())
