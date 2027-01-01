@@ -1,0 +1,3 @@
+[mcp_servers.pptx_chart_audit]
+command = "python"
+args = ["-m", "pptx_chart_audit_mcp"]

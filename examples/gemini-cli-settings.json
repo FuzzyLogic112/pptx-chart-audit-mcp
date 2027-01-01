@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pptx-chart-audit": {
+      "command": "python",
+      "args": ["-m", "pptx_chart_audit_mcp"]
+    }
+  }
+}
