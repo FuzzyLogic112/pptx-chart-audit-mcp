@@ -191,7 +191,7 @@ class PlannedChange(BaseModel):
     location: str
     series: str
     series_index: int
-    category: str
+    category: str | None
     category_index: int
     old_value: float | int | str | None = None
     new_value: float | int
@@ -211,7 +211,7 @@ class BlockedItem(BaseModel):
 
 
 class VerificationReport(BaseModel):
-    """Readback audit conclusion executed on staged files before publication."""
+    """Readback of mapped saved values; verified again at published paths when writing."""
 
     verified: bool
     basis: str = "saved_file_data_readback"

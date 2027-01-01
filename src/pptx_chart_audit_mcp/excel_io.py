@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import io
+import posixpath
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook
+from lxml import etree
+from openpyxl.utils.cell import range_boundaries
 
 from .a1_utils import (
     ParsedCellRef,
     format_sheet_prefix,
+    format_numeric_for_xml,
     normalize_numeric_for_write,
     parse_numeric_value,
     parse_single_cell_ref,
@@ -177,7 +181,10 @@ class DualWorkbookReader:
             return None
         val = self._wb_values[sheet][cell].value
         if val is None:
-            val = self._wb_formulas[sheet][cell].value
+            formula_cell = self._wb_formulas[sheet][cell]
+            if formula_cell.data_type == "f":
+                return None
+            val = formula_cell.value
         if val is None:
             return None
         return str(val)
@@ -193,41 +200,149 @@ class DualWorkbookReader:
         self.close()
 
 
+_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def _xml(data: bytes) -> etree._Element:
+    return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, no_network=True))
+
+
+def _xml_bytes(root: etree._Element) -> bytes:
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _relationships_part(part: str) -> str:
+    directory, name = posixpath.split(part)
+    return posixpath.join(directory, "_rels", name + ".rels")
+
+
+def _internal_relationships(
+    archive: zipfile.ZipFile, parent: str
+) -> dict[str, tuple[str, str]]:
+    rels_part = _relationships_part(parent) if parent else "_rels/.rels"
+    result: dict[str, tuple[str, str]] = {}
+    for rel in _xml(archive.read(rels_part)):
+        if rel.get("TargetMode") == "External":
+            continue
+        target = rel.get("Target")
+        if not target:
+            continue
+        path = posixpath.normpath(
+            target.lstrip("/") if target.startswith("/")
+            else posixpath.join(posixpath.dirname(parent), target)
+        )
+        result[rel.get("Id")] = (rel.get("Type"), path)
+    return result
+
+
+def _patch_sheet_constants(
+    root: etree._Element, updates: list[tuple[str, float | int]], label: str
+) -> None:
+    ns = {"s": _S}
+    cells = {c.get("r"): c for c in root.xpath("./s:sheetData/s:row/s:c", namespaces=ns)}
+    # Protect entire array/data-table formula ranges, not just the anchor cell.
+    formula_ranges = [
+        range_boundaries(f.get("ref"))
+        for f in root.xpath("./s:sheetData/s:row/s:c/s:f[@ref]", namespaces=ns)
+        if f.get("t") in ("array", "dataTable")
+    ]
+    for cell, new_val in updates:
+        coord = parse_single_cell_ref(cell)
+        target = cells.get(coord.cell)
+        if target is None:
+            raise WorkbookAccessError(f"Cannot locate existing numeric cell {label}!{cell}.")
+        if target.find(f"{{{_S}}}f") is not None or any(
+            min_col <= coord.col <= max_col and min_row <= coord.row <= max_row
+            for min_col, min_row, max_col, max_row in formula_ranges
+        ):
+            raise WorkbookAccessError(f"Refusing to overwrite formula cell or range {label}!{cell}.")
+        # Preserve cell/style metadata and all non-target cells. Remove only the
+        # target's old inline string (e.g. a number stored as text), if present.
+        target.set("t", "n")
+        inline_string = target.find(f"{{{_S}}}is")
+        if inline_string is not None:
+            target.remove(inline_string)
+        value = target.find(f"{{{_S}}}v")
+        if value is None:
+            value = etree.Element(f"{{{_S}}}v")
+            target.insert(0, value)
+        value.text = format_numeric_for_xml(normalize_numeric_for_write(new_val))
+
+
 def update_xlsx_constant_cells_bytes(
     raw_bytes: bytes,
     updates: list[tuple[str, str, float | int]],
     label: str = "Excel workbook",
 ) -> bytes:
-    """Update only specified constant numeric cells in an `.xlsx` byte buffer.
+    """Patch only target cell value elements; preserve untargeted member payloads.
 
-    Preserves worksheet formatting, styles, formulas in untouched cells, and all other sheets.
-    Raises WorkbookAccessError if any target cell is a formula cell.
+    Saved formula results are kept as historical values. Dependencies are not
+    evaluated here; request full recalculation when opening the modified workbook.
     """
     _check_ooxml_zip_bytes(raw_bytes, label)
-    wb = load_workbook(io.BytesIO(raw_bytes), data_only=False)
-    try:
-        for sheet, cell, new_val in updates:
-            if sheet not in wb.sheetnames:
+    if not updates:
+        return raw_bytes
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
+        # Follow OPC relationships rather than guessing worksheet file names from
+        # workbook order.
+        rels = _internal_relationships(zin, "")
+        workbook_parts = [
+            target for kind, target in rels.values()
+            if kind.endswith("/officeDocument")
+        ]
+        if len(workbook_parts) != 1:
+            raise WorkbookAccessError(f"Cannot locate a unique workbook part in {label}.")
+        workbook_part = workbook_parts[0]
+        workbook = _xml(zin.read(workbook_part))
+        if workbook.tag != f"{{{_S}}}workbook":
+            raise WorkbookAccessError(f"Unsupported workbook XML namespace in {label}.")
+        sheet_rels = _internal_relationships(zin, workbook_part)
+        sheets: dict[str, str] = {}
+        for sheet in workbook.findall(f"{{{_S}}}sheets/{{{_S}}}sheet"):
+            relationship = sheet_rels.get(sheet.get(f"{{{_R}}}id"))
+            if relationship and relationship[0].endswith("/worksheet"):
+                sheets[sheet.get("name")] = relationship[1]
+
+        grouped: dict[str, list[tuple[str, float | int]]] = {}
+        for sheet, cell, value in updates:
+            if sheet not in sheets:
                 raise WorkbookAccessError(f"Worksheet {sheet!r} not found in {label}.")
-            ws = wb[sheet]
-            existing = ws[cell].value
-            if isinstance(existing, str) and existing.startswith("="):
-                loc = f"{format_sheet_prefix(sheet)}!{cell}"
-                raise WorkbookAccessError(
-                    f"Refusing to overwrite formula cell {loc} ({existing}) in {label}."
-                )
-            if hasattr(existing, "text") and isinstance(getattr(existing, "text"), str) and getattr(existing, "text").startswith("="):
-                loc = f"{format_sheet_prefix(sheet)}!{cell}"
-                raise WorkbookAccessError(
-                    f"Refusing to overwrite array formula cell {loc} in {label}."
-                )
-            ws[cell].value = normalize_numeric_for_write(new_val)
+            grouped.setdefault(sheet, []).append((cell, value))
+        replacements: dict[str, bytes] = {}
+        for sheet, cells in grouped.items():
+            part = sheets[sheet]
+            root = _xml(zin.read(part))
+            _patch_sheet_constants(root, cells, f"{label}:{format_sheet_prefix(sheet)}")
+            replacements[part] = _xml_bytes(root)
+
+        # A constant edit may affect any formula, including another sheet. Keep
+        # saved results but never misrepresent them as recalculated. Do not
+        # override a user's manual calculation mode.
+        calc = workbook.find(f"{{{_S}}}calcPr")
+        if calc is None:
+            calc = etree.Element(f"{{{_S}}}calcPr")
+            after_calc = {
+                "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
+                "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst",
+            }
+            for idx, child in enumerate(workbook):
+                if isinstance(child.tag, str) and etree.QName(child).localname in after_calc:
+                    workbook.insert(idx, calc)
+                    break
+            else:
+                workbook.append(calc)
+        calc.set("fullCalcOnLoad", "1")
+        calc.set("forceFullCalc", "1")
+        replacements[workbook_part] = _xml_bytes(workbook)
 
         out = io.BytesIO()
-        wb.save(out)
+        with zipfile.ZipFile(out, "w") as zout:
+            zout.comment = zin.comment
+            for info in zin.infolist():
+                payload = replacements[info.filename] if info.filename in replacements else zin.read(info)
+                zout.writestr(info, payload)
         return out.getvalue()
-    finally:
-        wb.close()
 
 
 def write_updated_xlsx_file(

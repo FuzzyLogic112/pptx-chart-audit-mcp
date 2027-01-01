@@ -168,7 +168,7 @@ def create_server() -> MCPServer:
         annotations=_make_annotations(
             title="Sync PPTX Chart and External Excel",
             read_only=False,
-            destructive=False,
+            destructive=True,
             idempotent=False,
             open_world=False,
         ),
@@ -255,8 +255,9 @@ def create_server() -> MCPServer:
         """Preview or execute verified synchronization across PPT chart cache, embedded workbook, and external Excel.
 
         Guards formula write targets, pauses on unresolved PPT internal conflicts or ambiguous mappings,
-        stages writes to temp files, verifies all three values via readback audit before publishing,
-        and preserves backups with automatic rollback in overwrite mode.
+        stages writes to temp files, verifies three saved values before and after publishing,
+        atomically refuses existing outputs in non-overwrite mode, and preserves backups
+        with automatic rollback in overwrite mode. Does not recalculate workbook formulas.
         """
         try:
             result = _sync_chart_values(

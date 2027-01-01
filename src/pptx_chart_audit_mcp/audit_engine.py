@@ -22,7 +22,7 @@ def _build_summary(points: list[AuditPointResult]) -> AuditSummary:
     unverifiable = sum(1 for p in points if p.status == "unverifiable")
     if diff > 0 and unverifiable > 0:
         overall = "diff_and_unverifiable"
-    elif unverifiable > 0:
+    elif unverifiable > 0 or not points:
         overall = "unverifiable"
     elif diff > 0:
         overall = "diff"
@@ -83,8 +83,6 @@ def _resolve_category(
 ) -> tuple[int | None, str | None, str | None, str | None]:
     """Return `(category_index, category_label, error_code, suggestion)`."""
     cat_map = ser.categories
-    if not cat_map and chart.categories:
-        cat_map = {i: lbl for i, lbl in enumerate(chart.categories)}
 
     if mapping.category_index is not None:
         idx = mapping.category_index
@@ -97,14 +95,17 @@ def _resolve_category(
                 f"category_index={idx} 超出范围（可用 0..{max(max_len - 1, 0)}）。",
             )
         label = cat_map.get(idx)
-        if mapping.category is not None and label is not None and label != mapping.category:
+        if mapping.category is not None and (label is None or label == ""):
+            return (None, None, "category_label_unverified",
+                    f"category_index={idx} 没有可核实的分类标签；请仅使用 index，或恢复分类标签后再试。")
+        if mapping.category is not None and label != mapping.category:
             return (
                 None,
                 None,
                 "category_label_index_mismatch",
                 f"category_index={idx} 对应的分类标签是 '{label}'，与提供的 '{mapping.category}' 不一致。",
             )
-        return idx, label if label is not None else mapping.category, None, None
+        return idx, label if label else None, None, None
 
     assert mapping.category is not None
     matches = [idx for idx, lbl in sorted(cat_map.items()) if lbl == mapping.category]
@@ -135,6 +136,8 @@ def audit_chart_values(
     tolerance: float = 1e-9,
 ) -> AuditChartResult:
     """Audit mapped points across PPT chart cache, PPT embedded workbook, and external Excel."""
+    if not mappings:
+        raise ValueError("mappings must contain at least one explicit point mapping.")
     pptx_file = Path(pptx_path)
     xlsx_file = Path(xlsx_path)
 
@@ -329,6 +332,9 @@ def audit_chart_values(
                         )
                     )
                     continue
+
+                if cat_label is None:
+                    notes.append(f"只按点位索引 {cat_idx} 核对数值，分类标签未知，未核验标签。")
 
                 # 4. Read chart cache value
                 cache_num: float | int | None = None
