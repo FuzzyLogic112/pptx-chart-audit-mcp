@@ -113,10 +113,12 @@ def parse_chart_1d_range(formula: str) -> ParsedRangeRef:
         raise ValueError("Chart formula is empty.")
     if _EXTERNAL_REF_RE.search(text):
         raise ValueError(f"Chart formula references an external workbook: {formula!r}")
-    if "," in text or text.startswith("("):
-        raise ValueError(f"Non-contiguous multi-area chart formula is unsupported: {formula!r}")
-
     sheet, ref_part = split_sheet_and_ref(text)
+    # Commas in a quoted sheet name are legal; only the reference component
+    # can contain a multi-area union.
+    unquoted_sheet_union = sheet and "," in sheet and not text.lstrip("=").lstrip().startswith("'")
+    if "," in ref_part or text.startswith("(") or unquoted_sheet_union:
+        raise ValueError(f"Non-contiguous multi-area chart formula is unsupported: {formula!r}")
     if not sheet:
         raise ValueError(f"Chart formula is missing worksheet name: {formula!r}")
 

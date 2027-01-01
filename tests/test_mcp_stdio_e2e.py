@@ -146,3 +146,69 @@ async def _run_mcp_stdio_flow(work_dir: Path) -> None:
 def test_real_mcp_stdio_client_end_to_end(tmp_path: Path) -> None:
     """Spawn the actual MCP stdio server subprocess and exercise all 3 tools."""
     asyncio.run(_run_mcp_stdio_flow(tmp_path))
+
+
+def test_real_stdio_integrity_guards_and_formula_preservation(tmp_path: Path) -> None:
+    import hashlib
+    import shutil
+    from openpyxl import load_workbook
+    from .test_file_integrity import rewrite_chart_categories
+
+    async def run():
+        p, x = create_synthetic_sales_pair(tmp_path)
+        before = tuple(hashlib.sha256(f.read_bytes()).digest() for f in (p, x))
+        params = StdioServerParameters(command=sys.executable, args=["-m", "pptx_chart_audit_mcp"])
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+
+                async def call(tool, args):
+                    return _extract_tool_payload(await session.call_tool(tool, args))
+
+                listed = await call("list_charts", {"pptx_path": str(p)})
+                cid = listed["charts"][0]["chart_id"]
+                mapping = {"series": "华东区", "category": "6月", "new_value": 123,
+                           "excel_sheet": "Sales", "excel_cell": "B4"}
+                args = {"pptx_path": str(p), "xlsx_path": str(x), "chart_id": cid,
+                        "mappings": [mapping]}
+                sync_args = {**args, "mode": "set_value", "dry_run": False}
+                existing = tmp_path / "previous.pptx"
+                shutil.copy2(p, existing)
+                for other in (
+                    {"output_pptx_path": str(existing)},
+                    {"output_pptx_path": str(x)},
+                    {"output_pptx_path": str(tmp_path / "same.pptx"),
+                     "output_xlsx_path": str(tmp_path / "same.pptx")},
+                ):
+                    res = await call("sync_chart_values", {**sync_args, **other})
+                    assert res["status"] == "paused"
+                assert hashlib.sha256(existing.read_bytes()).digest() == before[0]
+                assert tuple(hashlib.sha256(f.read_bytes()).digest() for f in (p, x)) == before
+                res = await call("sync_chart_values", sync_args)
+                assert res["status"] == "synced" and res["verification"]["verified"]
+                wb = load_workbook(res["output_xlsx_path"], data_only=True)
+                assert [wb["Sales"][f].value for f in ("B4", "D2", "D3", "D4")] == [123, 140, 167, 208]
+                wb.close()
+                again = await call("audit_chart_values", {
+                    **args, "pptx_path": res["output_pptx_path"], "xlsx_path": res["output_xlsx_path"],
+                })
+                assert again["summary"]["overall_status"] == "match"
+
+                no_label = tmp_path / "unlabelled.pptx"
+                rewrite_chart_categories(p, no_label)
+                invalid_map = {**mapping, "category": "invalid label", "category_index": 2}
+                bad = await call("audit_chart_values", {
+                    **args, "pptx_path": str(no_label), "mappings": [invalid_map],
+                })
+                assert bad["points"][0]["status"] == "unverifiable"
+                assert "category_label_unverified" in bad["points"][0]["unverifiable_reasons"]
+
+                empty = await session.call_tool("audit_chart_values", {**args, "mappings": []})
+                # MCP 2.4.1 uses is_error; MCP 1.x uses isError. Both must
+                # report a real tool error, not a successful empty audit.
+                error_flag = getattr(empty, "is_error", getattr(empty, "isError", None))
+                assert error_flag is True, empty
+                assert any("mappings" in getattr(item, "text", "") for item in empty.content), empty
+                assert tuple(hashlib.sha256(f.read_bytes()).digest() for f in (p, x)) == before
+
+    asyncio.run(run())

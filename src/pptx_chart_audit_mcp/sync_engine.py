@@ -36,12 +36,12 @@ def _sha256_file(path: Path) -> str:
 
 def _default_synced_path(source_path: Path) -> Path:
     candidate = source_path.with_name(f"{source_path.stem}.synced{source_path.suffix}")
-    if not candidate.exists():
+    if not os.path.lexists(candidate):
         return candidate
     idx = 1
     while True:
         alt = source_path.with_name(f"{source_path.stem}.synced_{idx}{source_path.suffix}")
-        if not alt.exists():
+        if not os.path.lexists(alt):
             return alt
         idx += 1
 
@@ -49,12 +49,12 @@ def _default_synced_path(source_path: Path) -> Path:
 def _make_backup_path(source_path: Path) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     candidate = source_path.with_name(f"{source_path.stem}.bak.{stamp}{source_path.suffix}")
-    if not candidate.exists():
+    if not os.path.lexists(candidate):
         return candidate
     idx = 1
     while True:
         alt = source_path.with_name(f"{source_path.stem}.bak.{stamp}_{idx}{source_path.suffix}")
-        if not alt.exists():
+        if not os.path.lexists(alt):
             return alt
         idx += 1
 
@@ -67,6 +67,89 @@ def _safe_unlink(path: Path | None) -> None:
             path.unlink()
     except OSError:
         pass
+
+
+def _paths_alias(a: Path, b: Path) -> bool:
+    if os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve())):
+        return True
+    try:
+        return a.samefile(b)
+    except FileNotFoundError:
+        return False
+
+
+def _validate_outputs(
+    src_pptx: Path, src_xlsx: Path, dest_pptx: Path, dest_xlsx: Path,
+    write_pptx: bool, write_xlsx: bool, overwrite: bool,
+) -> list[BlockedItem]:
+    issues: list[BlockedItem] = []
+
+    def block(code: str, msg: str, path: Path) -> None:
+        issues.append(BlockedItem(mapping_index=-1, code=code, message=msg, location=str(path)))
+
+    for kind, source, other_source, target, needs_write in (
+        ("pptx", src_pptx, src_xlsx, dest_pptx, write_pptx),
+        ("xlsx", src_xlsx, src_pptx, dest_xlsx, write_xlsx),
+    ):
+        if not needs_write:
+            continue
+        if _paths_alias(target, other_source):
+            block("conflicting_output_path", "输出路径与另一份源文件是同一文件。", target)
+        if not overwrite and _paths_alias(target, source):
+            block("overwrite_required", "输出路径与源文件相同；请指定新路径或启用备份覆盖模式。", target)
+        if target.suffix.lower() != "." + kind:
+            block("invalid_output_suffix", f"输出文件必须使用 .{kind} 后缀。", target)
+        if not overwrite and os.path.lexists(target):
+            block("output_exists", "非覆盖模式不允许替换已有输出文件，请指定新路径。", target)
+        if overwrite and target.is_symlink():
+            block("conflicting_output_path", "覆盖模式不允许通过文件符号链接写入。", target)
+        if overwrite and target.stat().st_nlink > 1:
+            block("conflicting_output_path", "覆盖模式不允许覆盖有多个硬链接的源文件。", target)
+    if write_pptx and write_xlsx and _paths_alias(dest_pptx, dest_xlsx):
+        block("conflicting_output_path", "PPTX 与 XLSX 输出不能指向同一文件。", dest_pptx)
+    return issues
+
+
+def _verify_published_values(
+    pptx_path: Path, xlsx_path: Path, chart_id: str, mappings: list[PointMapping],
+    expected_by_index: dict[int, float | int], tolerance: float,
+) -> VerificationReport:
+    audit_after = audit_chart_values(pptx_path, xlsx_path, chart_id, mappings, tolerance)
+    mismatches: list[dict[str, object]] = []
+    for idx, pt in enumerate(audit_after.points):
+        exp = expected_by_index[idx]
+        ok = (
+            pt.status == "match" and pt.chart_cache_value is not None
+            and isinstance(pt.embedded_workbook_value, (int, float))
+            and isinstance(pt.external_excel_value, (int, float))
+            and numbers_equal(pt.chart_cache_value, exp, tolerance)
+            and numbers_equal(pt.embedded_workbook_value, exp, tolerance)
+            and numbers_equal(pt.external_excel_value, exp, tolerance)
+        )
+        if not ok:
+            mismatches.append({
+                "mapping_index": idx, "expected_value": exp, "status": pt.status,
+                "chart_cache_value": pt.chart_cache_value,
+                "embedded_workbook_value": pt.embedded_workbook_value,
+                "external_excel_value": pt.external_excel_value,
+                "diff_reasons": pt.diff_reasons, "unverifiable_reasons": pt.unverifiable_reasons,
+            })
+    verified = (
+        audit_after.summary.overall_status == "match"
+        and len(audit_after.points) == len(mappings)
+        and not mismatches
+    )
+    return VerificationReport(
+        verified=verified, audit_overall_status=audit_after.summary.overall_status,
+        matched_count=audit_after.summary.matched_count, diff_count=audit_after.summary.diff_count,
+        unverifiable_count=audit_after.summary.unverifiable_count,
+        mismatched_expected_points=mismatches,
+        conclusion=(
+            f"回读验证通过：{audit_after.summary.matched_count}/{audit_after.summary.total_points} 个点位三处值均与预期一致。"
+            if verified else "回读验证失败：点位未达到预期。"
+        ),
+    )
+
 
 
 def sync_chart_values(
@@ -116,6 +199,7 @@ def sync_chart_values(
             ],
         )
 
+    original_hashes = {p: _sha256_file(p) for p in (src_pptx, src_xlsx)}
     audit_before = audit_chart_values(
         pptx_path=src_pptx,
         xlsx_path=src_xlsx,
@@ -162,7 +246,7 @@ def sync_chart_values(
 
         assert chart_obj is not None
         assert pt.series is not None and pt.series_index is not None
-        assert pt.category is not None and pt.category_index is not None
+        assert pt.category_index is not None
         assert pt.embedded_cell_info is not None and pt.embedded_cell_info.sheet and pt.embedded_cell_info.cell
         assert pt.external_cell_info is not None and pt.external_cell_info.sheet and pt.external_cell_info.cell
         assert pt.embedded_location is not None and pt.external_location is not None
@@ -437,59 +521,43 @@ def sync_chart_values(
     needs_pptx_write = bool(cache_updates or embedded_updates)
     needs_xlsx_write = bool(external_updates)
 
-    # Determine destination output paths
-    if overwrite:
-        dest_pptx = src_pptx
-        dest_xlsx = src_xlsx
-    else:
-        if needs_pptx_write:
-            dest_pptx = Path(output_pptx_path) if output_pptx_path else _default_synced_path(src_pptx)
-            if dest_pptx.resolve() == src_pptx.resolve():
-                return SyncChartResult(
-                    status="paused",
-                    mode=mode,
-                    dry_run=dry_run,
-                    overwrite=False,
-                    chart_id=chart_id,
-                    source_pptx_path=str(src_pptx),
-                    source_xlsx_path=str(src_xlsx),
-                    planned_changes=planned_changes,
-                    blocked_items=[
-                        BlockedItem(
-                            mapping_index=-1,
-                            code="overwrite_required",
-                            message="output_pptx_path 与原 PPTX 路径相同，但 overwrite=False；请改用新输出路径或显式设置 overwrite=True（将先创建备份）。",
-                            location=str(src_pptx),
-                        )
-                    ],
-                    notes=notes,
-                )
-        else:
-            dest_pptx = src_pptx
-        if needs_xlsx_write:
-            dest_xlsx = Path(output_xlsx_path) if output_xlsx_path else _default_synced_path(src_xlsx)
-            if dest_xlsx.resolve() == src_xlsx.resolve():
-                return SyncChartResult(
-                    status="paused",
-                    mode=mode,
-                    dry_run=dry_run,
-                    overwrite=False,
-                    chart_id=chart_id,
-                    source_pptx_path=str(src_pptx),
-                    source_xlsx_path=str(src_xlsx),
-                    planned_changes=planned_changes,
-                    blocked_items=[
-                        BlockedItem(
-                            mapping_index=-1,
-                            code="overwrite_required",
-                            message="output_xlsx_path 与原 XLSX 路径相同，但 overwrite=False；请改用新输出路径或显式设置 overwrite=True（将先创建备份）。",
-                            location=str(src_xlsx),
-                        )
-                    ],
-                    notes=notes,
-                )
-        else:
-            dest_xlsx = src_xlsx
+    # Only validate destinations that will actually be written. If no values
+    # need changing the original file path remains the result.
+    dest_pptx = src_pptx if overwrite or not needs_pptx_write else (
+        Path(output_pptx_path) if output_pptx_path else _default_synced_path(src_pptx)
+    )
+    dest_xlsx = src_xlsx if overwrite or not needs_xlsx_write else (
+        Path(output_xlsx_path) if output_xlsx_path else _default_synced_path(src_xlsx)
+    )
+    try:
+        path_issues = _validate_outputs(
+            src_pptx, src_xlsx, dest_pptx, dest_xlsx,
+            needs_pptx_write, needs_xlsx_write, overwrite,
+        )
+    except (OSError, RuntimeError) as exc:
+        path_issues = [BlockedItem(mapping_index=-1, code="invalid_output_path", message=str(exc))]
+
+    if embedded_updates or external_updates:
+        notes.append(
+            "工作簿保留所有未直接修改的公式及已保存结果；相关公式结果可能已过期，"
+            "请在 Excel 中重新计算。回读仅验证显式映射点位的保存数值，不代表公式已经重算。"
+        )
+        # Formula dependencies cannot be evaluated by this offline service.
+        # Avoid certifying cached formula results from a workbook that this same
+        # request modifies (even when a mapped formula is only a read source).
+        for idx, point in enumerate(audit_before.points):
+            if ((embedded_updates and point.embedded_cell_info and point.embedded_cell_info.is_formula)
+                or (external_updates and point.external_cell_info and point.external_cell_info.is_formula)):
+                path_issues.append(BlockedItem(
+                    mapping_index=idx, code="formula_recalculation_required",
+                    message="映射依赖同批次修改的工作簿中的公式结果，无法确认缓存仍有效；请分步修改并重算。",
+                ))
+    if path_issues:
+        return SyncChartResult(
+            status="paused", mode=mode, dry_run=dry_run, overwrite=overwrite,
+            chart_id=chart_id, source_pptx_path=str(src_pptx), source_xlsx_path=str(src_xlsx),
+            planned_changes=planned_changes, blocked_items=path_issues, notes=notes,
+        )
 
     if dry_run:
         return SyncChartResult(
@@ -571,56 +639,10 @@ def sync_chart_values(
         # Readback verification on staged temp files BEFORE publishing!
         verify_pptx = tmp_pptx if tmp_pptx is not None else src_pptx
         verify_xlsx = tmp_xlsx if tmp_xlsx is not None else src_xlsx
-        audit_after = audit_chart_values(
-            pptx_path=verify_pptx,
-            xlsx_path=verify_xlsx,
-            chart_id=chart_id,
-            mappings=mappings,
-            tolerance=tolerance,
+        verification_report = _verify_published_values(
+            verify_pptx, verify_xlsx, chart_id, mappings, expected_by_index, tolerance,
         )
-
-        mismatches: list[dict[str, object]] = []
-        for idx, pt in enumerate(audit_after.points):
-            exp = expected_by_index[idx]
-            ok = (
-                pt.status == "match"
-                and pt.chart_cache_value is not None
-                and isinstance(pt.embedded_workbook_value, (int, float))
-                and isinstance(pt.external_excel_value, (int, float))
-                and numbers_equal(pt.chart_cache_value, exp, tolerance)
-                and numbers_equal(pt.embedded_workbook_value, exp, tolerance)
-                and numbers_equal(pt.external_excel_value, exp, tolerance)
-            )
-            if not ok:
-                mismatches.append(
-                    {
-                        "mapping_index": idx,
-                        "expected_value": exp,
-                        "status": pt.status,
-                        "chart_cache_value": pt.chart_cache_value,
-                        "embedded_workbook_value": pt.embedded_workbook_value,
-                        "external_excel_value": pt.external_excel_value,
-                        "diff_reasons": pt.diff_reasons,
-                        "unverifiable_reasons": pt.unverifiable_reasons,
-                    }
-                )
-
-        verified = audit_after.summary.overall_status == "match" and not mismatches
-        verification_report = VerificationReport(
-            verified=verified,
-            audit_overall_status=audit_after.summary.overall_status,
-            matched_count=audit_after.summary.matched_count,
-            diff_count=audit_after.summary.diff_count,
-            unverifiable_count=audit_after.summary.unverifiable_count,
-            mismatched_expected_points=mismatches,
-            conclusion=(
-                f"回读验证通过：{audit_after.summary.matched_count}/{audit_after.summary.total_points} 个点位三处值均与预期一致。"
-                if verified
-                else f"回读验证失败：存在 {len(mismatches)} 个点位未达到预期，已中止发布并清理临时文件。"
-            ),
-        )
-
-        if not verified:
+        if not verification_report.verified:
             _safe_unlink(tmp_pptx)
             _safe_unlink(tmp_xlsx)
             return SyncChartResult(
@@ -644,6 +666,10 @@ def sync_chart_values(
         if tmp_xlsx is not None:
             publish_ops.append(("xlsx", tmp_xlsx, dest_xlsx))
 
+        if any(_sha256_file(p) != digest for p, digest in original_hashes.items()):
+            raise OSError("A source file changed while staging; retry from a fresh audit.")
+        staged_hashes = {target: _sha256_file(staged) for _, staged, target in publish_ops}
+
         if overwrite:
             backups: dict[Path, tuple[Path, str]] = {}
             backup_paths: list[str] = []
@@ -651,7 +677,9 @@ def sync_chart_values(
                 for _, _, target in publish_ops:
                     orig_hash = _sha256_file(target)
                     bak_path = _make_backup_path(target)
-                    shutil.copy2(target, bak_path)
+                    with bak_path.open("xb") as backup_file, target.open("rb") as original_file:
+                        shutil.copyfileobj(original_file, backup_file)
+                    shutil.copystat(target, bak_path)
                     if _sha256_file(bak_path) != orig_hash:
                         raise OSError(f"Backup hash verification failed for {target}")
                     backups[target] = (bak_path, orig_hash)
@@ -670,7 +698,9 @@ def sync_chart_values(
                     backup_files=backup_paths,
                     planned_changes=planned_changes,
                     notes=notes,
-                    verification=verification_report,
+                    verification=verification_report.model_copy(update={
+                        "verified": False, "conclusion": "发布未完成。",
+                    }),
                     error=f"Failed while creating backup before overwrite: {exc}",
                 )
 
@@ -681,7 +711,17 @@ def sync_chart_values(
                         _before_replace_hook(kind, target)
                     os.replace(staged, target)
                     replaced.append(target)
+                verification_report = _verify_published_values(
+                    dest_pptx, dest_xlsx, chart_id, mappings, expected_by_index, tolerance,
+                )
+                if not verification_report.verified or any(
+                    _sha256_file(path) != digest for path, digest in staged_hashes.items()
+                ):
+                    raise OSError("Final-path readback verification failed.")
             except Exception as exc:
+                verification_report = verification_report.model_copy(update={
+                    "verified": False, "conclusion": "最终发布路径未通过回读验证。",
+                })
                 restored_files: list[str] = []
                 rollback_errors: list[str] = []
                 all_hashes_ok = True
@@ -749,41 +789,65 @@ def sync_chart_values(
                 verification=verification_report,
             )
 
-        # Non-overwrite publish mode: publish new output files; remove any partial output on failure
-        created_outputs: list[Path] = []
+        # Same-directory hard-link publication is atomic and cannot overwrite an
+        # existing file, including one created after preview/preflight. On a
+        # filesystem without hard-link support fail closed; never fall back to
+        # os.replace. Keep staged names until final readback to identify outputs
+        # owned by this transaction during rollback.
+        created_outputs: list[tuple[Path, Path]] = []
         try:
             for kind, staged, target in publish_ops:
                 if _before_replace_hook is not None:
                     _before_replace_hook(kind, target)
-                os.replace(staged, target)
-                created_outputs.append(target)
+                os.link(staged, target)
+                created_outputs.append((staged, target))
+            verification_report = _verify_published_values(
+                dest_pptx, dest_xlsx, chart_id, mappings, expected_by_index, tolerance,
+            )
+            if not verification_report.verified or any(
+                _sha256_file(path) != digest for path, digest in staged_hashes.items()
+            ):
+                raise OSError("Final-path readback verification failed.")
+            if any(_sha256_file(p) != digest for p, digest in original_hashes.items()):
+                raise OSError("A source file changed during publication.")
         except Exception as exc:
-            for created in created_outputs:
-                _safe_unlink(created)
+            rollback_errors: list[str] = []
+            for staged, target in reversed(created_outputs):
+                try:
+                    if (
+                        not target.is_symlink() and target.samefile(staged)
+                        and _sha256_file(target) == staged_hashes[target]
+                    ):
+                        target.unlink()
+                    else:
+                        rollback_errors.append(f"Output changed independently; not removed: {target}")
+                except FileNotFoundError:
+                    pass
+                except OSError as rb_exc:
+                    rollback_errors.append(f"Could not clean output {target}: {rb_exc}")
             _safe_unlink(tmp_pptx)
             _safe_unlink(tmp_xlsx)
+            try:
+                hashes_ok = all(_sha256_file(p) == digest for p, digest in original_hashes.items())
+            except OSError:
+                hashes_ok = False
             return SyncChartResult(
-                status="failed",
-                mode=mode,
-                dry_run=False,
-                overwrite=False,
-                chart_id=chart_id,
-                source_pptx_path=str(src_pptx),
-                source_xlsx_path=str(src_xlsx),
-                planned_changes=planned_changes,
-                notes=notes,
-                verification=verification_report,
+                status="failed", mode=mode, dry_run=False, overwrite=False,
+                chart_id=chart_id, source_pptx_path=str(src_pptx), source_xlsx_path=str(src_xlsx),
+                planned_changes=planned_changes, notes=notes,
+                verification=verification_report.model_copy(update={
+                    "verified": False, "conclusion": "最终发布路径未通过回读验证。",
+                }),
                 rollback=RollbackReport(
-                    triggered=True,
-                    succeeded=True,
-                    restored_files=[],
-                    backup_files=[],
-                    original_hashes_verified=True,
-                    error=None,
+                    triggered=True, succeeded=not rollback_errors and hashes_ok,
+                    original_hashes_verified=hashes_ok,
+                    error="; ".join(rollback_errors) if rollback_errors else None,
                 ),
-                error=f"Publish to new output file failed; partial outputs cleaned and originals untouched: {exc}",
+                error=f"Publish to new output file failed: {exc}",
             )
 
+        _safe_unlink(tmp_pptx)
+        _safe_unlink(tmp_xlsx)
         applied = [c for c in planned_changes if c.changed]
         return SyncChartResult(
             status="synced",
