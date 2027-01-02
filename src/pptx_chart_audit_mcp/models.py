@@ -140,6 +140,11 @@ class AuditPointResult(BaseModel):
     series_index: int | None = None
     category: str | None = None
     category_index: int | None = None
+    chart_cache_category: str | None = None
+    embedded_workbook_category: str | None = None
+    external_excel_category: str | None = None
+    embedded_category_location: str | None = None
+    external_category_location: str | None = None
     chart_cache_value: float | int | None = None
     embedded_workbook_value: float | int | str | None = None
     external_excel_value: float | int | str | None = None

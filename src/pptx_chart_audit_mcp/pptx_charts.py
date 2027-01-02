@@ -12,7 +12,7 @@ from lxml import etree
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-from .a1_utils import format_numeric_for_xml, parse_chart_1d_range, parse_numeric_value
+from .a1_utils import format_numeric_for_xml, format_sheet_prefix, parse_chart_1d_range, parse_numeric_value
 from .excel_io import (
     DualWorkbookReader,
     WorkbookAccessError,
@@ -68,9 +68,15 @@ class ParsedSeries:
     series_index: int
     name: str
     duplicate_name: bool = False
+    series_name_conflict: tuple[str, str, str] | None = None
     val_formula: str | None = None
     cat_formula: str | None = None
+    has_cat_element: bool = False
     categories: dict[int, str] = field(default_factory=dict)
+    cache_categories: dict[int, str] = field(default_factory=dict)
+    embedded_categories: dict[int, str] = field(default_factory=dict)
+    embedded_cat_cells: dict[int, str] = field(default_factory=dict)
+    embedded_cat_error: str | None = None
     category_cache_missing: bool = False
     has_val_cache: bool = False
     val_cache_points: dict[int, float | int | None] = field(default_factory=dict)
@@ -158,40 +164,60 @@ def _read_series_name(
     ser_el: etree._Element,
     series_index: int,
     emb_reader: DualWorkbookReader | None,
-) -> str:
+) -> tuple[str, tuple[str, str, str] | None]:
     tx_el = ser_el.find("c:tx", namespaces=NS)
     if tx_el is not None:
         str_ref = tx_el.find("c:strRef", namespaces=NS)
         if str_ref is not None:
             pt_v = str_ref.find("c:strCache/c:pt/c:v", namespaces=NS)
-            if pt_v is not None and pt_v.text is not None and pt_v.text.strip():
-                return pt_v.text.strip()
+            cache_name = pt_v.text.strip() if (pt_v is not None and pt_v.text is not None and pt_v.text.strip()) else None
+            emb_name: str | None = None
+            emb_loc: str | None = None
             f_el = str_ref.find("c:f", namespaces=NS)
             if f_el is not None and f_el.text and emb_reader is not None:
                 try:
                     rng = parse_chart_1d_range(f_el.text)
+                    emb_loc = f"{format_sheet_prefix(rng.sheet)}!{rng.cells[0]}"
                     label = emb_reader.read_label(rng.sheet, rng.cells[0])
                     if label is not None and label.strip():
-                        return label.strip()
+                        emb_name = label.strip()
                 except ValueError:
                     pass
+            conflict: tuple[str, str, str] | None = None
+            if cache_name and emb_name and emb_loc and cache_name != emb_name:
+                conflict = (cache_name, emb_loc, emb_name)
+            if cache_name:
+                return cache_name, conflict
+            if emb_name:
+                return emb_name, None
         v_el = tx_el.find("c:v", namespaces=NS)
         if v_el is not None and v_el.text is not None and v_el.text.strip():
-            return v_el.text.strip()
-    return f"Series {series_index + 1}"
+            return v_el.text.strip(), None
+    return f"Series {series_index + 1}", None
 
 
 def _read_categories(
     ser_el: etree._Element,
     emb_reader: DualWorkbookReader | None,
-) -> tuple[str | None, dict[int, str], bool]:
-    """Read category formula and `{idx: label}` map from `<c:cat>`."""
+) -> tuple[
+    bool,
+    str | None,
+    dict[int, str],
+    dict[int, str],
+    dict[int, str],
+    str | None,
+    bool,
+]:
+    """Read category formula, chart cache `{idx: label}`, and embedded workbook `{idx: label}` separately."""
     cat_el = ser_el.find("c:cat", namespaces=NS)
     if cat_el is None:
-        return None, {}, True
+        return False, None, {}, {}, {}, None, True
 
     cat_formula: str | None = None
-    labels: dict[int, str] = {}
+    cache_labels: dict[int, str] = {}
+    emb_labels: dict[int, str] = {}
+    emb_cells: dict[int, str] = {}
+    emb_error: str | None = None
     cache_missing = False
 
     str_ref = cat_el.find("c:strRef", namespaces=NS)
@@ -211,7 +237,7 @@ def _read_categories(
                 idx_attr = pt.get("idx")
                 v_el = pt.find("c:v", namespaces=NS)
                 if idx_attr is not None and v_el is not None and v_el.text is not None:
-                    labels[int(idx_attr)] = v_el.text
+                    cache_labels[int(idx_attr)] = v_el.text
     elif num_ref is not None:
         f_el = num_ref.find("c:f", namespaces=NS)
         cat_formula = f_el.text.strip() if f_el is not None and f_el.text else None
@@ -223,7 +249,7 @@ def _read_categories(
                 idx_attr = pt.get("idx")
                 v_el = pt.find("c:v", namespaces=NS)
                 if idx_attr is not None and v_el is not None and v_el.text is not None:
-                    labels[int(idx_attr)] = v_el.text
+                    cache_labels[int(idx_attr)] = v_el.text
     elif multi_ref is not None:
         f_el = multi_ref.find("c:f", namespaces=NS)
         cat_formula = f_el.text.strip() if f_el is not None and f_el.text else None
@@ -240,33 +266,41 @@ def _read_categories(
                     if idx_attr is not None and v_el is not None and v_el.text is not None:
                         per_idx.setdefault(int(idx_attr), []).append(v_el.text)
             for idx, parts in per_idx.items():
-                labels[idx] = " / ".join(parts)
+                cache_labels[idx] = " / ".join(parts)
     elif str_lit is not None:
         for pt in str_lit.findall("c:pt", namespaces=NS):
             idx_attr = pt.get("idx")
             v_el = pt.find("c:v", namespaces=NS)
             if idx_attr is not None and v_el is not None and v_el.text is not None:
-                labels[int(idx_attr)] = v_el.text
+                cache_labels[int(idx_attr)] = v_el.text
     elif num_lit is not None:
         for pt in num_lit.findall("c:pt", namespaces=NS):
             idx_attr = pt.get("idx")
             v_el = pt.find("c:v", namespaces=NS)
             if idx_attr is not None and v_el is not None and v_el.text is not None:
-                labels[int(idx_attr)] = v_el.text
+                cache_labels[int(idx_attr)] = v_el.text
     else:
         cache_missing = True
 
-    if not labels and cat_formula and emb_reader is not None:
+    if not cat_formula:
+        emb_error = "chart_category_formula_missing"
+    else:
         try:
             rng = parse_chart_1d_range(cat_formula)
-            for idx, cell_coord in enumerate(rng.cells):
-                lbl = emb_reader.read_label(rng.sheet, cell_coord)
-                if lbl is not None:
-                    labels[idx] = lbl
         except ValueError:
-            pass
+            emb_error = "chart_category_formula_unparseable"
+        else:
+            if emb_reader is not None:
+                if rng.sheet not in emb_reader.sheetnames:
+                    emb_error = "embedded_category_sheet_not_found"
+                else:
+                    for idx, cell_coord in enumerate(rng.cells):
+                        emb_cells[idx] = f"{format_sheet_prefix(rng.sheet)}!{cell_coord}"
+                        lbl = emb_reader.read_label(rng.sheet, cell_coord)
+                        if lbl is not None:
+                            emb_labels[idx] = lbl
 
-    return cat_formula, labels, cache_missing
+    return True, cat_formula, cache_labels, emb_labels, emb_cells, emb_error, cache_missing
 
 
 def _read_values_cache(
@@ -440,20 +474,41 @@ def parse_presentation(pptx_path: Path | str) -> ParsedPresentation:
             ser_idx = 0
             for plot_el in plot_elements:
                 for ser_el in plot_el.findall("c:ser", namespaces=NS):
-                    ser_name = _read_series_name(ser_el, ser_idx, emb_reader)
-                    cat_formula, cat_map, cat_cache_missing = _read_categories(ser_el, emb_reader)
+                    ser_name, ser_name_conflict = _read_series_name(ser_el, ser_idx, emb_reader)
+                    (
+                        has_cat_el,
+                        cat_formula,
+                        cache_cat_map,
+                        emb_cat_map,
+                        emb_cat_cells,
+                        emb_cat_error,
+                        cat_cache_missing,
+                    ) = _read_categories(ser_el, emb_reader)
+                    cat_map = dict(cache_cat_map) if cache_cat_map else dict(emb_cat_map)
                     val_formula, has_val_cache, val_points, val_raw, pt_count = _read_values_cache(ser_el)
                     if cat_map:
                         pt_count = max(pt_count, max(cat_map.keys()) + 1)
+                    if emb_cat_map:
+                        pt_count = max(pt_count, max(emb_cat_map.keys()) + 1)
                     if not has_val_cache:
                         chart_warnings.append(f"Series '{ser_name}' (index {ser_idx}) is missing numeric value cache (<c:numCache>).")
+                    if cache_cat_map and emb_cat_map and cache_cat_map != emb_cat_map:
+                        chart_warnings.append(
+                            f"Series '{ser_name}' (index {ser_idx}) has category label conflict between chart cache and embedded workbook."
+                        )
                     parsed_series.append(
                         ParsedSeries(
                             series_index=ser_idx,
                             name=ser_name,
+                            series_name_conflict=ser_name_conflict,
                             val_formula=val_formula,
                             cat_formula=cat_formula,
+                            has_cat_element=has_cat_el,
                             categories=cat_map,
+                            cache_categories=cache_cat_map,
+                            embedded_categories=emb_cat_map,
+                            embedded_cat_cells=emb_cat_cells,
+                            embedded_cat_error=emb_cat_error,
                             category_cache_missing=cat_cache_missing,
                             has_val_cache=has_val_cache,
                             val_cache_points=val_points,

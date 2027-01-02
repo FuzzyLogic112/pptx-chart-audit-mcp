@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -110,29 +111,79 @@ def _validate_outputs(
     return issues
 
 
+@dataclass(frozen=True)
+class _ExpectedPointReadback:
+    value: float | int
+    series: str
+    series_index: int
+    category: str
+    category_index: int
+    embedded_location: str
+    embedded_category_location: str
+    external_location: str
+    external_category_location: str
+
+
 def _verify_published_values(
-    pptx_path: Path, xlsx_path: Path, chart_id: str, mappings: list[PointMapping],
-    expected_by_index: dict[int, float | int], tolerance: float,
+    pptx_path: Path,
+    xlsx_path: Path,
+    chart_id: str,
+    mappings: list[PointMapping],
+    expected_by_index: dict[int, _ExpectedPointReadback],
+    tolerance: float,
 ) -> VerificationReport:
     audit_after = audit_chart_values(pptx_path, xlsx_path, chart_id, mappings, tolerance)
     mismatches: list[dict[str, object]] = []
     for idx, pt in enumerate(audit_after.points):
         exp = expected_by_index[idx]
-        ok = (
-            pt.status == "match" and pt.chart_cache_value is not None
+        categories_ok = (
+            bool(exp.category)
+            and pt.category == exp.category
+            and pt.chart_cache_category == exp.category
+            and pt.embedded_workbook_category == exp.category
+            and pt.external_excel_category == exp.category
+            and pt.category_index == exp.category_index
+            and pt.series == exp.series
+            and pt.series_index == exp.series_index
+        )
+        cells_ok = (
+            bool(exp.embedded_location)
+            and bool(exp.embedded_category_location)
+            and bool(exp.external_location)
+            and bool(exp.external_category_location)
+            and pt.embedded_location == exp.embedded_location
+            and pt.embedded_category_location == exp.embedded_category_location
+            and pt.external_location == exp.external_location
+            and pt.external_category_location == exp.external_category_location
+        )
+        values_ok = (
+            pt.status == "match"
+            and pt.chart_cache_value is not None
             and isinstance(pt.embedded_workbook_value, (int, float))
             and isinstance(pt.external_excel_value, (int, float))
-            and numbers_equal(pt.chart_cache_value, exp, tolerance)
-            and numbers_equal(pt.embedded_workbook_value, exp, tolerance)
-            and numbers_equal(pt.external_excel_value, exp, tolerance)
+            and numbers_equal(pt.chart_cache_value, exp.value, tolerance)
+            and numbers_equal(pt.embedded_workbook_value, exp.value, tolerance)
+            and numbers_equal(pt.external_excel_value, exp.value, tolerance)
         )
-        if not ok:
+        if not (categories_ok and cells_ok and values_ok):
             mismatches.append({
-                "mapping_index": idx, "expected_value": exp, "status": pt.status,
+                "mapping_index": idx,
+                "expected_value": exp.value,
+                "expected_category": exp.category,
+                "expected_embedded_location": exp.embedded_location,
+                "expected_external_location": exp.external_location,
+                "status": pt.status,
+                "actual_category": pt.category,
+                "chart_cache_category": pt.chart_cache_category,
+                "embedded_workbook_category": pt.embedded_workbook_category,
+                "external_excel_category": pt.external_excel_category,
+                "embedded_location": pt.embedded_location,
+                "external_location": pt.external_location,
                 "chart_cache_value": pt.chart_cache_value,
                 "embedded_workbook_value": pt.embedded_workbook_value,
                 "external_excel_value": pt.external_excel_value,
-                "diff_reasons": pt.diff_reasons, "unverifiable_reasons": pt.unverifiable_reasons,
+                "diff_reasons": pt.diff_reasons,
+                "unverifiable_reasons": pt.unverifiable_reasons,
             })
     verified = (
         audit_after.summary.overall_status == "match"
@@ -145,8 +196,8 @@ def _verify_published_values(
         unverifiable_count=audit_after.summary.unverifiable_count,
         mismatched_expected_points=mismatches,
         conclusion=(
-            f"回读验证通过：{audit_after.summary.matched_count}/{audit_after.summary.total_points} 个点位三处值均与预期一致。"
-            if verified else "回读验证失败：点位未达到预期。"
+            f"回读验证通过：{audit_after.summary.matched_count}/{audit_after.summary.total_points} 个点位三处分类、单元格与数值均与预期一致。"
+            if verified else "回读验证失败：分类、单元格或数值未达到预期。"
         ),
     )
 
@@ -215,7 +266,7 @@ def sync_chart_values(
     blocked_items: list[BlockedItem] = []
     notes: list[str] = []
 
-    expected_by_index: dict[int, float | int] = {}
+    expected_by_index: dict[int, _ExpectedPointReadback] = {}
     cache_updates: dict[tuple[int, int], float | int] = {}
     embedded_updates: dict[tuple[str, str], float | int] = {}
     external_updates: dict[tuple[str, str], float | int] = {}
@@ -246,10 +297,11 @@ def sync_chart_values(
 
         assert chart_obj is not None
         assert pt.series is not None and pt.series_index is not None
-        assert pt.category_index is not None
+        assert pt.category is not None and pt.category_index is not None
         assert pt.embedded_cell_info is not None and pt.embedded_cell_info.sheet and pt.embedded_cell_info.cell
         assert pt.external_cell_info is not None and pt.external_cell_info.sheet and pt.external_cell_info.cell
         assert pt.embedded_location is not None and pt.external_location is not None
+        assert pt.embedded_category_location is not None and pt.external_category_location is not None
 
         emb_sheet, emb_cell = pt.embedded_cell_info.sheet, pt.embedded_cell_info.cell
         ext_sheet, ext_cell = pt.external_cell_info.sheet, pt.external_cell_info.cell
@@ -430,7 +482,17 @@ def sync_chart_values(
         if dup_conflict:
             continue
 
-        expected_by_index[idx] = target_value
+        expected_by_index[idx] = _ExpectedPointReadback(
+            value=target_value,
+            series=pt.series,
+            series_index=pt.series_index,
+            category=pt.category,
+            category_index=pt.category_index,
+            embedded_location=pt.embedded_location,
+            embedded_category_location=pt.embedded_category_location,
+            external_location=pt.external_location,
+            external_category_location=pt.external_category_location,
+        )
 
         # 5. Record planned changes
         if update_cache:

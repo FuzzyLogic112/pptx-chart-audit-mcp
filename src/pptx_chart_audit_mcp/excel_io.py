@@ -10,7 +10,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 from lxml import etree
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import get_column_letter, range_boundaries
 
 from .a1_utils import (
     ParsedCellRef,
@@ -188,6 +188,137 @@ class DualWorkbookReader:
         if val is None:
             return None
         return str(val)
+
+    def inspect_external_category_alignment(
+        self,
+        sheet: str,
+        col: int,
+        row: int,
+        expected_category: str,
+        series_categories: set[str],
+    ) -> tuple[str | None, str | None, str | None, str | None]:
+        """Verify that an external Excel value cell aligns with `expected_category` without duplicates or conflicts.
+
+        Returns `(ext_category_label, ext_category_location, error_code, error_message)`.
+        """
+        if sheet not in self.sheetnames:
+            return None, None, "excel_sheet_not_found", f"Worksheet {sheet!r} not found in {self.label}."
+
+        ws = self._wb_values[sheet]
+        max_row = min(max(ws.max_row or 1, row), 5000)
+        max_col = min(max(ws.max_column or 1, col), 500)
+        sheet_prefix = format_sheet_prefix(sheet)
+        target_loc = f"{sheet_prefix}!{get_column_letter(col)}{row}"
+        known_cats = {c for c in series_categories if c} | {expected_category}
+
+        # 1. Search candidate category columns to the left of `col` (standard vertical table layout)
+        best_col: int | None = None
+        best_col_overlap = 0
+        best_col_entries: list[tuple[int, str]] = []
+        for c_hdr in range(1, col):
+            col_let = get_column_letter(c_hdr)
+            entries: list[tuple[int, str]] = []
+            overlap = 0
+            for r_idx in range(1, max_row + 1):
+                raw_lbl = self.read_label(sheet, f"{col_let}{r_idx}")
+                if raw_lbl is not None and raw_lbl.strip():
+                    clean_lbl = raw_lbl.strip()
+                    entries.append((r_idx, clean_lbl))
+                    if clean_lbl in known_cats:
+                        overlap += 1
+            if overlap > best_col_overlap:
+                best_col_overlap = overlap
+                best_col = c_hdr
+                best_col_entries = entries
+
+        if best_col is not None:
+            col_let = get_column_letter(best_col)
+            cat_loc = f"{sheet_prefix}!{col_let}{row}"
+            raw_at_row = self.read_label(sheet, f"{col_let}{row}")
+            actual_lbl = raw_at_row.strip() if raw_at_row is not None and raw_at_row.strip() else None
+            matching_rows = [r_idx for r_idx, lbl in best_col_entries if lbl == expected_category]
+            if len(matching_rows) > 1:
+                dup_locs = [f"{sheet_prefix}!{col_let}{r_idx}" for r_idx in matching_rows]
+                return (
+                    actual_lbl,
+                    cat_loc,
+                    "external_excel_duplicate_category",
+                    f"外部 Excel 分类列存在重复标签 {expected_category!r}（位置：{dup_locs}），停止写入以防错行。",
+                )
+            if actual_lbl != expected_category:
+                hint = f"（外部表中 {expected_category!r} 位于 {sheet_prefix}!{col_let}{matching_rows[0]}）" if matching_rows else ""
+                return (
+                    actual_lbl,
+                    cat_loc,
+                    "external_excel_category_conflict",
+                    f"外部 Excel 映射标签冲突：目标单元格 {target_loc} 所在行分类单元格 {cat_loc} 为 {actual_lbl!r}，与图表分类 {expected_category!r} 不一致{hint}。",
+                )
+            return actual_lbl, cat_loc, None, None
+
+        # 2. Search candidate category header rows above `row` (horizontal table layout)
+        best_row: int | None = None
+        best_row_overlap = 0
+        best_row_entries: list[tuple[int, str]] = []
+        for r_hdr in range(1, row):
+            entries_r: list[tuple[int, str]] = []
+            overlap = 0
+            for c_idx in range(1, max_col + 1):
+                raw_lbl = self.read_label(sheet, f"{get_column_letter(c_idx)}{r_hdr}")
+                if raw_lbl is not None and raw_lbl.strip():
+                    clean_lbl = raw_lbl.strip()
+                    entries_r.append((c_idx, clean_lbl))
+                    if clean_lbl in known_cats:
+                        overlap += 1
+            if overlap > best_row_overlap:
+                best_row_overlap = overlap
+                best_row = r_hdr
+                best_row_entries = entries_r
+
+        if best_row is not None:
+            cat_loc = f"{sheet_prefix}!{get_column_letter(col)}{best_row}"
+            raw_at_col = self.read_label(sheet, f"{get_column_letter(col)}{best_row}")
+            actual_lbl = raw_at_col.strip() if raw_at_col is not None and raw_at_col.strip() else None
+            matching_cols = [c_idx for c_idx, lbl in best_row_entries if lbl == expected_category]
+            if len(matching_cols) > 1:
+                dup_locs = [f"{sheet_prefix}!{get_column_letter(c_idx)}{best_row}" for c_idx in matching_cols]
+                return (
+                    actual_lbl,
+                    cat_loc,
+                    "external_excel_duplicate_category",
+                    f"外部 Excel 分类行存在重复标签 {expected_category!r}（位置：{dup_locs}），停止写入以防错列。",
+                )
+            if actual_lbl != expected_category:
+                hint = (
+                    f"（外部表中 {expected_category!r} 位于 {sheet_prefix}!{get_column_letter(matching_cols[0])}{best_row}）"
+                    if matching_cols
+                    else ""
+                )
+                return (
+                    actual_lbl,
+                    cat_loc,
+                    "external_excel_category_conflict",
+                    f"外部 Excel 映射标签冲突：目标单元格 {target_loc} 所在列分类单元格 {cat_loc} 为 {actual_lbl!r}，与图表分类 {expected_category!r} 不一致{hint}。",
+                )
+            return actual_lbl, cat_loc, None, None
+
+        # 3. Check if column A on this row carries a conflicting label when no category matched anywhere
+        if col > 1:
+            raw_a = self.read_label(sheet, f"A{row}")
+            if raw_a is not None and raw_a.strip():
+                cat_loc = f"{sheet_prefix}!A{row}"
+                return (
+                    raw_a.strip(),
+                    cat_loc,
+                    "external_excel_category_conflict",
+                    f"外部 Excel 映射标签冲突：目标单元格 {target_loc} 所在行分类单元格 {cat_loc} 为 {raw_a.strip()!r}，与图表分类 {expected_category!r} 不一致。",
+                )
+
+        return (
+            None,
+            None,
+            "external_excel_category_unverified",
+            f"外部 Excel 单元格 {target_loc} 未找到与图表分类 {expected_category!r} 对应的行列分类标签，映射引用不明。",
+        )
 
     def close(self) -> None:
         self._wb_formulas.close()
