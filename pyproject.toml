@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pptx-chart-audit-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local stdio MCP server for 3-way auditing and verified synchronization across PowerPoint chart caches, embedded Excel workbooks, and external Excel source sheets."
 readme = "README.md"
 license = { text = "MIT" }
