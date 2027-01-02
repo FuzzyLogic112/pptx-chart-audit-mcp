@@ -4,22 +4,43 @@ on:
     branches: [verify/pr2-windows-20270102]
 permissions: {}
 jobs:
-  windows-pptx:
+  pr-checks:
     permissions:
       contents: read
-    runs-on: windows-latest
-    timeout-minutes: 15
+      pull-requests: read
+      actions: read
+      checks: read
+      statuses: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 688f49cfb0309fcc2049d09d0743058309f38340
-          persist-credentials: false
-      - name: Verify source revision
+      - name: Verify all four open PRs at the reviewed heads
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PAGER: cat
+          NO_COLOR: "1"
         run: |
-          if ((git rev-parse HEAD) -ne '688f49cfb0309fcc2049d09d0743058309f38340') { throw 'wrong head SHA' }
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -v
-      - run: python examples/run_mcp_demo.py
+          set -euo pipefail
+          gh --version
+          failed=0
+          check_pr() {
+            local repo="$1" expected="$2" observed
+            printf '\n--- %s ---\n' "$repo"
+            observed=$(gh pr view 2 --repo "$repo" --json headRefOid,state) || return 1
+            printf '%s\n' "$observed"
+            if ! jq -e --arg sha "$expected" '.headRefOid == $sha and .state == "OPEN"' <<< "$observed" >/dev/null; then
+              echo 'PR is not open or its head changed. Stop acceptance.'
+              return 1
+            fi
+            printf 'gh pr checks 2 --repo %s\n' "$repo"
+            gh pr checks 2 --repo "$repo" || return 1
+            observed=$(gh pr view 2 --repo "$repo" --json headRefOid,state) || return 1
+            printf '%s\n' "$observed"
+            jq -e --arg sha "$expected" '.headRefOid == $sha and .state == "OPEN"' <<< "$observed" >/dev/null || return 1
+          }
+          check_pr FuzzyLogic112/mcp-slim-gateway c8a255455b4955f48b47a115a43dcb3f2eff8768 || failed=1
+          check_pr FuzzyLogic112/local-doc-redact-restore-skill 7e7d45ce3d43b26156461d603c210ec50d864329 || failed=1
+          check_pr FuzzyLogic112/pptx-chart-audit-mcp 688f49cfb0309fcc2049d09d0743058309f38340 || failed=1
+          check_pr FuzzyLogic112/windows-portable-upgrade-check-skill 0543e40dad68c163f5e113f50e8fad882b271a30 || failed=1
+          exit "$failed"
