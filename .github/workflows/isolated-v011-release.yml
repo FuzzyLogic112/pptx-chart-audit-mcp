@@ -1,0 +1,66 @@
+name: Verify and publish PPTX 0.1.1
+on:
+  push:
+    branches: [verify/pptx-v0.1.1-release-20270102]
+permissions: {}
+env:
+  TARGET: 2c84b872e40c2944325b1f7e2d4fa6dcae8b33d5
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions: {contents: read}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2c84b872e40c2944325b1f7e2d4fa6dcae8b33d5
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Verify the checkout and install
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:TARGET) {throw 'Unexpected checkout'}
+          python -m pip install -e ".[dev]"
+      - name: Verify package metadata and import version
+        run: python -c "import importlib.metadata as m, pptx_chart_audit_mcp as p; assert m.version('pptx-chart-audit-mcp') == p.__version__ == '0.1.1'"
+      - name: Run synthetic regression suite
+        run: python -m pytest -v
+      - name: Run live stdio demo
+        run: python examples/run_mcp_demo.py
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions: {contents: write, actions: read}
+    timeout-minutes: 10
+    steps:
+      - name: Confirm accepted merge, exact main CI, untouched old release; tag and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: FuzzyLogic112/pptx-chart-audit-mcp
+          CI_RUN: "53277452462"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$REPO"
+          test "$GITHUB_REF_NAME" = "verify/pptx-v0.1.1-release-20270102"
+          api="repos/$REPO"
+          test "$(gh api "$api/git/ref/heads/main" --jq '.object.sha')" = "$TARGET"
+          test "$(gh api "$api/pulls/2" --jq '[.merged,.head.sha,.merge_commit_sha]|@tsv')" = "$(printf 'true\t688f49cfb0309fcc2049d09d0743058309f38340\ta3cc26c97d0dd1e620a75469a99a07c89660c11a')"
+          test "$(gh api "$api/git/ref/tags/v0.1.0" --jq '.object.sha')" = "e0aafa2b9a5154dc3b411626f354a75c055b19ed"
+          test "$(gh api "$api/releases/tags/v0.1.0" --jq '.id')" = "506230964"
+          for attempt in {1..45}; do
+            run=$(gh api "$api/actions/runs/$CI_RUN")
+            jq -e --arg target "$TARGET" '.name == "CI" and .head_branch == "main" and .event == "push" and .head_sha == $target' <<<"$run" >/dev/null
+            if [[ $(jq -r .status <<<"$run") == completed ]]; then break; fi
+            sleep 6
+          done
+          jq -e '.status == "completed" and .conclusion == "success"' <<<"$run" >/dev/null
+          gh api "$api/actions/runs/$CI_RUN/jobs" | jq -e '(.jobs|length)==3 and all(.jobs[];.conclusion=="success")' >/dev/null
+          test "$(gh api "$api/git/ref/heads/main" --jq '.object.sha')" = "$TARGET"
+          gh api "$api/git/matching-refs/tags/v0.1.1" | jq -e 'all(.[];.ref!="refs/tags/v0.1.1")' >/dev/null
+          gh api --paginate "$api/releases?per_page=100" | jq -es 'add|all(.[];.tag_name!="v0.1.1")' >/dev/null
+          gh api --method POST "$api/git/refs" -f ref=refs/tags/v0.1.1 -f sha="$TARGET" --jq '.ref + " -> " + .object.sha'
+          test "$(gh api "$api/git/ref/tags/v0.1.1" --jq '.object.sha')" = "$TARGET"
+          gh release create v0.1.1 --repo "$REPO" --verify-tag --target "$TARGET" --title "v0.1.1" --notes "Validate category alignment across chart caches, embedded workbooks and mapped Excel rows/columns before sync, and verify data on readback. Includes Windows console/demo regressions. This release was tested with synthetic files and a real stdio MCP demo on Windows and Linux; no Office/WPS GUI or formula recalculation was verified for this release. PR: #2."
+          gh release view v0.1.1 --repo "$REPO" --json url,isDraft,isPrerelease,tagName
