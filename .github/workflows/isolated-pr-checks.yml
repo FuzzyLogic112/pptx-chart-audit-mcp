@@ -1,0 +1,42 @@
+name: Isolated PR acceptance
+on:
+  push:
+    branches: [verify/pr2-windows-20270102]
+permissions: {}
+jobs:
+  windows-pptx:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f1d7e3940b7fb72cd38b1df8ff7eed68ed4ca10d
+          persist-credentials: false
+      - name: Verify source revision
+        run: |
+          if ((git rev-parse HEAD) -ne 'f1d7e3940b7fb72cd38b1df8ff7eed68ed4ca10d') { throw 'wrong head SHA' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -v
+      - run: python examples/run_mcp_demo.py
+  pr-checks:
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      statuses: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect existing PR checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr checks 2 --repo FuzzyLogic112/local-doc-redact-restore-skill
+          gh pr checks 2 --repo FuzzyLogic112/pptx-chart-audit-mcp
+          gh pr checks 2 --repo FuzzyLogic112/windows-portable-upgrade-check-skill
