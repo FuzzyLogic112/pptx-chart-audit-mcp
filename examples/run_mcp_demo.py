@@ -151,7 +151,13 @@ async def run_demo() -> dict[str, Any]:
 
 def main() -> None:
     report = asyncio.run(run_demo())
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    try:
+        rendered.encode(sys.stdout.encoding or "utf-8")
+    except UnicodeEncodeError:
+        # Redirected Windows stdout may use a legacy code page.
+        rendered = json.dumps(report, ensure_ascii=True, indent=2)
+    print(rendered)
 
 
 if __name__ == "__main__":
