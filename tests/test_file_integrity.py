@@ -170,13 +170,13 @@ def test_unverified_labels_and_index_only_support(tmp_path):
     sync = sync_chart_values(unlabelled, x, cid, [m], mode="set_value", dry_run=False)
     assert sync.status == "paused"
     index_only = m.model_copy(update={"category": None})
-    sync = sync_chart_values(unlabelled, x, cid, [index_only], mode="set_value", dry_run=False)
-    assert sync.status == "synced"
-    assert sync.verification.verified
-    result = audit_chart_values(sync.output_pptx_path, sync.output_xlsx_path, cid, [index_only])
-    assert result.points[0].status == "match"
-    assert result.points[0].category is None
-    assert any("未核验标签" in note for note in result.points[0].notes)
+    audit_idx = audit_chart_values(unlabelled, x, cid, [index_only])
+    assert audit_idx.points[0].status == "unverifiable"
+    assert "chart_category_missing" in audit_idx.points[0].unverifiable_reasons
+    for dry_run in (True, False):
+        sync = sync_chart_values(unlabelled, x, cid, [index_only], mode="set_value", dry_run=dry_run)
+        assert sync.status == "paused"
+        assert sync.blocked_items[0].code == "chart_category_missing"
 
 
 def test_valid_sheet_name_with_comma_and_quote():

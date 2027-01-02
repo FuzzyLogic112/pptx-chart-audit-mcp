@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .a1_utils import format_sheet_prefix, numbers_equal, parse_chart_1d_range
+from .a1_utils import format_sheet_prefix, numbers_equal, parse_chart_1d_range, parse_single_cell_ref
 from .excel_io import DualWorkbookReader, WorkbookAccessError
 from .models import (
     AuditChartResult,
@@ -76,56 +76,227 @@ def _resolve_series(
     return matches[0], None, None
 
 
-def _resolve_category(
+def _check_category_value_range_alignment(
+    ser: ParsedSeries,
+) -> tuple[str | None, str | None]:
+    """Ensure <c:cat> range and <c:val> range have matching length and aligned row/col indices."""
+    if not ser.cat_formula or not ser.val_formula or ser.embedded_cat_error:
+        return None, None
+    try:
+        cat_rng = parse_chart_1d_range(ser.cat_formula)
+        val_rng = parse_chart_1d_range(ser.val_formula)
+    except ValueError:
+        return None, None
+
+    if len(cat_rng.cells) != len(val_rng.cells):
+        return (
+            "category_value_range_mismatch",
+            (
+                f"系列 '{ser.name}' 的分类范围 {ser.cat_formula}（{len(cat_rng.cells)} 格）"
+                f"与数值范围 {ser.val_formula}（{len(val_rng.cells)} 格）长度不一致，引用不明。"
+            ),
+        )
+    if cat_rng.sheet == val_rng.sheet and len(cat_rng.cells) > 1:
+        c_refs = [parse_single_cell_ref(c) for c in cat_rng.cells]
+        v_refs = [parse_single_cell_ref(v) for v in val_rng.cells]
+        cat_vertical = c_refs[0].col == c_refs[-1].col
+        val_vertical = v_refs[0].col == v_refs[-1].col
+        if cat_vertical != val_vertical:
+            return (
+                "category_value_range_misaligned",
+                f"系列 '{ser.name}' 的分类范围 {ser.cat_formula} 与数值范围 {ser.val_formula} 方向不一致，引用不明。",
+            )
+        if cat_vertical and [c.row for c in c_refs] != [v.row for v in v_refs]:
+            return (
+                "category_value_range_misaligned",
+                f"系列 '{ser.name}' 的分类范围 {ser.cat_formula} 与数值范围 {ser.val_formula} 行号未对齐，引用不明。",
+            )
+        if (not cat_vertical) and [c.col for c in c_refs] != [v.col for v in v_refs]:
+            return (
+                "category_value_range_misaligned",
+                f"系列 '{ser.name}' 的分类范围 {ser.cat_formula} 与数值范围 {ser.val_formula} 列号未对齐，引用不明。",
+            )
+    return None, None
+
+
+def _resolve_and_verify_category(
     chart: ParsedChart,
     ser: ParsedSeries,
     mapping: PointMapping,
-) -> tuple[int | None, str | None, str | None, str | None]:
-    """Return `(category_index, category_label, error_code, suggestion)`."""
-    cat_map = ser.categories
+    emb_available: bool,
+) -> tuple[
+    int | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    list[str],
+    list[str],
+]:
+    """Verify chart category cache and embedded workbook category range, returning:
+    `(cat_idx, canonical_category, cache_category, emb_category, emb_cat_location, errors, suggestions)`.
+    """
+    errors: list[str] = []
+    suggestions: list[str] = []
+    part_loc = f"{chart.chart_part}::series[{ser.series_index}]({ser.name})"
+
+    if not ser.has_cat_element:
+        if mapping.category is not None:
+            errors.append("category_label_unverified")
+            suggestions.append(
+                f"{part_loc} 缺少分类定义 (<c:cat>)，无法核实提供的分类标签 {mapping.category!r}。"
+            )
+        else:
+            errors.append("chart_category_missing")
+            suggestions.append(
+                f"{part_loc}::pt[{mapping.category_index}] 缺少分类定义 (<c:cat>) 及内嵌工作簿分类范围，引用不明，已拒绝盲写。"
+            )
+        return mapping.category_index, None, None, None, None, errors, suggestions
+
+    if ser.category_cache_missing or not ser.cache_categories:
+        errors.append("chart_category_cache_missing")
+        suggestions.append(f"{part_loc} 缺少图表分类缓存 (<c:strCache>/<c:numCache>)，引用不明。")
+
+    if emb_available:
+        if not ser.cat_formula:
+            errors.append("chart_category_formula_missing")
+            suggestions.append(f"{part_loc} 缺少内嵌工作簿分类引用公式 (<c:cat>//<c:f>)，分类范围引用不明。")
+        elif ser.embedded_cat_error:
+            errors.append(ser.embedded_cat_error)
+            suggestions.append(f"{part_loc} 内嵌工作簿分类引用公式 {ser.cat_formula!r} 无效或工作表缺失。")
+
+    rng_err, rng_msg = _check_category_value_range_alignment(ser)
+    if rng_err:
+        errors.append(rng_err)
+        if rng_msg:
+            suggestions.append(rng_msg)
+
+    cache_by_label: dict[str, list[int]] = {}
+    for i, lbl in sorted(ser.cache_categories.items()):
+        if lbl != "":
+            cache_by_label.setdefault(lbl, []).append(i)
+    emb_by_label: dict[str, list[int]] = {}
+    for i, lbl in sorted(ser.embedded_categories.items()):
+        if lbl != "":
+            emb_by_label.setdefault(lbl, []).append(i)
+
+    max_len = max(
+        ser.point_count,
+        (max(ser.cache_categories.keys()) + 1) if ser.cache_categories else 0,
+        (max(ser.embedded_categories.keys()) + 1) if ser.embedded_categories else 0,
+    )
 
     if mapping.category_index is not None:
         idx = mapping.category_index
-        max_len = max(ser.point_count, (max(cat_map.keys()) + 1) if cat_map else 0)
         if idx < 0 or (max_len > 0 and idx >= max_len):
-            return (
-                None,
-                None,
-                "category_index_out_of_range",
-                f"category_index={idx} 超出范围（可用 0..{max(max_len - 1, 0)}）。",
+            errors.append("category_index_out_of_range")
+            suggestions.append(f"category_index={idx} 超出范围（可用 0..{max(max_len - 1, 0)}）。")
+            return None, None, None, None, None, errors, suggestions
+
+        cache_lbl = ser.cache_categories.get(idx)
+        emb_lbl = ser.embedded_categories.get(idx)
+        emb_cat_loc = ser.embedded_cat_cells.get(idx)
+
+        if not ser.category_cache_missing and (cache_lbl is None or cache_lbl == ""):
+            errors.append("chart_category_point_missing")
+            suggestions.append(f"{part_loc}::pt[{idx}] 缺少图表分类缓存标签。")
+        if emb_available and ser.cat_formula and not ser.embedded_cat_error and (emb_lbl is None or emb_lbl == ""):
+            errors.append("embedded_category_point_missing")
+            suggestions.append(f"内嵌工作簿分类单元格 {emb_cat_loc or idx} 缺少分类标签。")
+
+        if cache_lbl and emb_lbl and cache_lbl != emb_lbl:
+            errors.append("category_label_conflict")
+            suggestions.append(
+                f"分类标签冲突（显式 category_index={idx} 不可跳过）：图表缓存 {part_loc}::pt[{idx}] 为 {cache_lbl!r}，"
+                f"但内嵌工作簿 {emb_cat_loc} 为 {emb_lbl!r}。"
             )
-        label = cat_map.get(idx)
-        if mapping.category is not None and (label is None or label == ""):
-            return (None, None, "category_label_unverified",
-                    f"category_index={idx} 没有可核实的分类标签；请仅使用 index，或恢复分类标签后再试。")
-        if mapping.category is not None and label != mapping.category:
-            return (
-                None,
-                None,
-                "category_label_index_mismatch",
-                f"category_index={idx} 对应的分类标签是 '{label}'，与提供的 '{mapping.category}' 不一致。",
-            )
-        return idx, label if label else None, None, None
+
+        if mapping.category is not None:
+            if (cache_lbl and cache_lbl != mapping.category) or (emb_lbl and emb_lbl != mapping.category):
+                if "category_label_conflict" not in errors:
+                    errors.append("category_label_index_mismatch")
+                suggestions.append(
+                    f"category_index={idx} 对应图表缓存={cache_lbl!r}、内嵌工作簿({emb_cat_loc})={emb_lbl!r}，"
+                    f"与提供的 category={mapping.category!r} 不一致。"
+                )
+
+        for check_lbl in {x for x in (cache_lbl, emb_lbl, mapping.category) if x}:
+            c_dups = cache_by_label.get(check_lbl, [])
+            e_dups = emb_by_label.get(check_lbl, [])
+            if len(c_dups) > 1 or len(e_dups) > 1:
+                errors.append("duplicate_category_label")
+                e_locs = [ser.embedded_cat_cells.get(i, str(i)) for i in e_dups]
+                suggestions.append(
+                    f"检测到重复分类标签 {check_lbl!r}（图表缓存 idx={c_dups}，内嵌工作簿 {e_locs}），显式索引不可跳过重复标签冲突。"
+                )
+                break
+
+        canonical = cache_lbl if (cache_lbl and emb_lbl and cache_lbl == emb_lbl) else (cache_lbl or emb_lbl)
+        return idx, canonical, cache_lbl, emb_lbl, emb_cat_loc, errors, suggestions
 
     assert mapping.category is not None
-    matches = [idx for idx, lbl in sorted(cat_map.items()) if lbl == mapping.category]
-    if not matches:
-        available = [f"{idx}:{lbl}" for idx, lbl in sorted(cat_map.items())]
-        return (
-            None,
-            None,
-            "category_not_found",
-            f"系列 '{ser.name}' 中未找到分类 '{mapping.category}'。可选分类：{available}。",
+    target_cat = mapping.category
+    c_idxs = cache_by_label.get(target_cat, [])
+    e_idxs = emb_by_label.get(target_cat, [])
+
+    if len(c_idxs) > 1 or len(e_idxs) > 1:
+        errors.append("duplicate_category_label")
+        errors.append("ambiguous_category_label")
+        e_locs = [ser.embedded_cat_cells.get(i, str(i)) for i in e_idxs]
+        suggestions.append(
+            f"存在重复分类标签 {target_cat!r}（图表缓存 idx={c_idxs}，内嵌工作簿 {e_locs}），已停止写入以防错行。"
         )
-    if len(matches) > 1:
+        return None, None, None, None, None, errors, suggestions
+
+    if not ser.category_cache_missing and emb_available and ser.cat_formula and not ser.embedded_cat_error:
+        if not c_idxs and not e_idxs:
+            available = [f"{i}:{lbl}" for i, lbl in sorted(ser.cache_categories.items())]
+            errors.append("category_not_found")
+            suggestions.append(f"系列 '{ser.name}' 中未找到分类 {target_cat!r}。可选分类：{available}。")
+            return None, None, None, None, None, errors, suggestions
+        if c_idxs != e_idxs:
+            errors.append("category_label_conflict")
+            c_desc = [
+                f"{part_loc}::pt[{i}]={ser.cache_categories.get(i)!r} (内嵌 {ser.embedded_cat_cells.get(i)}={ser.embedded_categories.get(i)!r})"
+                for i in c_idxs
+            ]
+            e_desc = [
+                f"{ser.embedded_cat_cells.get(i)}={ser.embedded_categories.get(i)!r} (图表缓存 pt[{i}]={ser.cache_categories.get(i)!r})"
+                for i in e_idxs
+            ]
+            suggestions.append(
+                f"PPT 图表分类缓存与内嵌工作簿标签冲突：分类 {target_cat!r} 在图表缓存位于 {c_desc or '未找到'}，"
+                f"而在内嵌工作簿位于 {e_desc or '未找到'}。已停止写入以防写错行。"
+            )
+            return None, None, None, None, None, errors, suggestions
+
+        idx = c_idxs[0]
         return (
-            None,
-            None,
-            "ambiguous_category_label",
-            f"存在多个同名分类标签 '{mapping.category}'（category_index={matches}），请补充 category_index 以明确映射。",
+            idx,
+            target_cat,
+            ser.cache_categories.get(idx),
+            ser.embedded_categories.get(idx),
+            ser.embedded_cat_cells.get(idx),
+            errors,
+            suggestions,
         )
-    idx = matches[0]
-    return idx, cat_map[idx], None, None
+
+    # Fallback when embedded workbook or category cache is already unavailable (errors already populated above)
+    cand = c_idxs or e_idxs
+    if not cand:
+        errors.append("category_not_found")
+        suggestions.append(f"系列 '{ser.name}' 中未找到分类 {target_cat!r}。")
+        return None, None, None, None, None, errors, suggestions
+    idx = cand[0]
+    return (
+        idx,
+        target_cat,
+        ser.cache_categories.get(idx),
+        ser.embedded_categories.get(idx),
+        ser.embedded_cat_cells.get(idx),
+        errors,
+        suggestions,
+    )
 
 
 def audit_chart_values(
@@ -309,12 +480,54 @@ def audit_chart_values(
                     )
                     continue
 
-                # 3. Resolve category
-                cat_idx, cat_label, cat_err_code, cat_err_msg = _resolve_category(chart, ser, mapping)
-                if cat_err_code is not None or cat_idx is None:
-                    unverifiable_reasons.append(cat_err_code or "category_not_found")
-                    if cat_err_msg:
-                        suggestions.append(cat_err_msg)
+                if ser.series_name_conflict is not None:
+                    c_sname, emb_sloc, e_sname = ser.series_name_conflict
+                    unverifiable_reasons.append("series_label_conflict")
+                    suggestions.append(
+                        f"系列名称冲突：图表缓存系列名为 {c_sname!r}，但内嵌工作簿 {emb_sloc} 为 {e_sname!r}。"
+                    )
+
+                # 3. Verify chart category cache + embedded workbook category range + external Excel mapping
+                emb_available = (
+                    not chart.external_link_target
+                    and emb_open_error is None
+                    and chart.has_embedded_workbook
+                    and emb_reader is not None
+                )
+                (
+                    cat_idx,
+                    cat_label,
+                    cache_cat_label,
+                    emb_cat_label,
+                    emb_cat_location,
+                    cat_errors,
+                    cat_msgs,
+                ) = _resolve_and_verify_category(chart, ser, mapping, emb_available=emb_available)
+                for code in cat_errors:
+                    if code not in unverifiable_reasons:
+                        unverifiable_reasons.append(code)
+                suggestions.extend(cat_msgs)
+
+                ext_cat_label: str | None = None
+                ext_cat_location: str | None = None
+                if parsed_ext is not None and parsed_ext.sheet is not None and cat_label:
+                    series_cat_set = set(ser.cache_categories.values()) | set(ser.embedded_categories.values())
+                    ext_cat_label, ext_cat_location, ext_cat_err, ext_cat_msg = (
+                        ext_reader.inspect_external_category_alignment(
+                            sheet=parsed_ext.sheet,
+                            col=parsed_ext.col,
+                            row=parsed_ext.row,
+                            expected_category=cat_label,
+                            series_categories=series_cat_set,
+                        )
+                    )
+                    if ext_cat_err is not None:
+                        if ext_cat_err not in unverifiable_reasons:
+                            unverifiable_reasons.append(ext_cat_err)
+                        if ext_cat_msg:
+                            suggestions.append(ext_cat_msg)
+
+                if cat_idx is None:
                     results.append(
                         AuditPointResult(
                             mapping_index=idx,
@@ -323,6 +536,11 @@ def audit_chart_values(
                             series_index=ser.series_index,
                             category=mapping.category,
                             category_index=mapping.category_index,
+                            chart_cache_category=cache_cat_label,
+                            embedded_workbook_category=emb_cat_label,
+                            external_excel_category=ext_cat_label,
+                            embedded_category_location=emb_cat_location,
+                            external_category_location=ext_cat_location,
                             external_excel_value=ext_cell_info.value if ext_cell_info else None,
                             external_location=ext_location,
                             external_cell_info=ext_cell_info,
@@ -332,9 +550,6 @@ def audit_chart_values(
                         )
                     )
                     continue
-
-                if cat_label is None:
-                    notes.append(f"只按点位索引 {cat_idx} 核对数值，分类标签未知，未核验标签。")
 
                 # 4. Read chart cache value
                 cache_num: float | int | None = None
@@ -460,6 +675,11 @@ def audit_chart_values(
                         series_index=ser.series_index,
                         category=cat_label,
                         category_index=cat_idx,
+                        chart_cache_category=cache_cat_label,
+                        embedded_workbook_category=emb_cat_label,
+                        external_excel_category=ext_cat_label,
+                        embedded_category_location=emb_cat_location,
+                        external_category_location=ext_cat_location,
                         chart_cache_value=cache_num,
                         embedded_workbook_value=emb_cell_info.value if emb_cell_info else None,
                         external_excel_value=ext_cell_info.value if ext_cell_info else None,
