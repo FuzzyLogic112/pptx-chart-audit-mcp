@@ -39,7 +39,7 @@ jobs:
             printf '%s\n' "$observed"
             jq -e --arg sha "$expected" '.headRefOid == $sha and .state == "OPEN"' <<< "$observed" >/dev/null || return 1
           }
-          check_pr FuzzyLogic112/mcp-slim-gateway c8a255455b4955f48b47a115a43dcb3f2eff8768 || failed=1
+          check_pr FuzzyLogic112/mcp-slim-gateway 564d843dcab9f559514182ee154d0582ddb10035 || failed=1
           check_pr FuzzyLogic112/local-doc-redact-restore-skill 7e7d45ce3d43b26156461d603c210ec50d864329 || failed=1
           check_pr FuzzyLogic112/pptx-chart-audit-mcp 688f49cfb0309fcc2049d09d0743058309f38340 || failed=1
           check_pr FuzzyLogic112/windows-portable-upgrade-check-skill 0543e40dad68c163f5e113f50e8fad882b271a30 || failed=1
